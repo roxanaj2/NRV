@@ -15,6 +15,7 @@ from ....utils.geom._misc import CShape, create_cshape
 from ....backend._file_handler import rmv_ext
 from ._MshCreator import MshCreator, pi
 
+
 ENT_DOM_offset = {
     "Volume": 0,
     "Surface": 1,
@@ -59,7 +60,8 @@ def get_mesh_domid(objtype: str, objid: int = 0, is_surf: bool = False) -> int:
     return domid
 
 
-ELEC_TYPES = ["CUFF MP", "CUFF", "LIFE"]
+# MODIFIED TO INCUDE CUSTOM SHAPE
+ELEC_TYPES = ["CUFF MP", "CUFF", "LIFE", "PLANAR"]
 
 
 def is_NerveMshCreator(object):
@@ -80,23 +82,6 @@ def is_NerveMshCreator(object):
 
 
 def get_node_physical_id(id_ax: int, i_node: int, volume: bool = False) -> int:
-    """
-    Compute the physical-domain identifier associated with one myelinated node.
-
-    Parameters
-    ----------
-    id_ax : int
-        Base physical identifier of the parent axon.
-    i_node : int
-        Node index along the axon.
-    volume : bool, optional
-        Reserved flag for API compatibility.
-
-    Returns
-    -------
-    int
-        Physical identifier assigned to that node.
-    """
     id_ax_volume = id_ax - id_ax % 2
     i_node_str = str(2 * i_node)
     while len(i_node_str) < 3:
@@ -189,14 +174,6 @@ class NerveMshCreator(MshCreator):
         self.is_refined = False
 
     def get_parameters(self):
-        """
-        Export the current mesh-creator configuration as a dictionary.
-
-        Returns
-        -------
-        dict
-            Mesh-creator parameters and stored geometry descriptors.
-        """
         param = {}
         param["res"] = self.res
         param["L"] = self.L
@@ -338,6 +315,8 @@ class NerveMshCreator(MshCreator):
                     self.add_CUFF(ID=i, **electrode["kwargs"])
                 elif "LIFE" in electrode["type"]:
                     self.add_LIFE(ID=i, **electrode["kwargs"])
+                elif "PLANAR" in electrode["type"]:
+                    self.add_PLANAR(ID=i, **electrode["kwargs"])
             self.fragment(verbose=False)
             self.is_geo = True
 
@@ -556,16 +535,6 @@ class NerveMshCreator(MshCreator):
         self.electrodes[ID] = {"type": elec_type, "res": res, "kwargs": kwargs}
 
     def __collect_geom_ppt(self, d_store: dict, shape_ids: tuple[tuple[int]]):
-        """
-        Collect bounding-box properties for a created geometry entity.
-
-        Parameters
-        ----------
-        d_store : dict
-            Dictionary updated in place.
-        shape_ids : tuple
-            Gmsh entity identifiers associated with the geometry.
-        """
         for c in shape_ids:
             bbox = np.round(self.model.occ.getBoundingBox(*c), 4)
             if np.isclose(abs(bbox[0] - bbox[3]), self.L):
@@ -580,9 +549,6 @@ class NerveMshCreator(MshCreator):
     ####################################################################################################
 
     def compute_domains(self):
-        """
-        Associate geometric entities with physical domains.
-        """
         if not self.is_geo:
             rise_error("compute geometry before domain")
         elif not self.is_dom:
@@ -841,6 +807,52 @@ class NerveMshCreator(MshCreator):
         )
         return size_test and com_test
 
+    def __is_PLANAR_electrode(self, ID, dx, dy, dz, com, dim_key):
+        """
+        Internal use only: identify a rectangular planar electrode entity.
+
+        PLANAR electrodes are represented as axis-aligned boxes. Volumes are
+        matched by the full box dimensions and center of mass. Faces are matched
+        by checking whether their center lies on one of the six box boundaries
+        and whether their bounding-box dimensions match one of the three face
+        orientations.
+        """
+        elec_kwargs = self.electrodes[ID]["kwargs"]
+        if self.electrodes[ID]["type"] != "PLANAR":
+            return False
+
+        length_x = elec_kwargs["length_x"]
+        width_y = elec_kwargs["width_y"]
+        thickness_z = elec_kwargs["thickness_z"]
+        x_c = elec_kwargs["x_c"]
+        y_c = elec_kwargs["y_c"]
+        z_c = elec_kwargs["z_c"]
+
+        if dim_key == "volume":
+            size_test = np.allclose([dx, dy, dz], [length_x, width_y, thickness_z])
+            com_test = np.allclose(com, (x_c, y_c, z_c))
+            return size_test and com_test
+
+        x_min, x_max = x_c - length_x / 2, x_c + length_x / 2
+        y_min, y_max = y_c - width_y / 2, y_c + width_y / 2
+        z_min, z_max = z_c - thickness_z / 2, z_c + thickness_z / 2
+
+        in_x = x_min <= com[0] <= x_max
+        in_y = y_min <= com[1] <= y_max
+        in_z = z_min <= com[2] <= z_max
+
+        xy_face = np.allclose([dx, dy, dz], [length_x, width_y, 0]) and np.isclose(
+            com[2], [z_min, z_max]
+        ).any()
+        xz_face = np.allclose([dx, dy, dz], [length_x, 0, thickness_z]) and np.isclose(
+            com[1], [y_min, y_max]
+        ).any()
+        yz_face = np.allclose([dx, dy, dz], [0, width_y, thickness_z]) and np.isclose(
+            com[0], [x_min, x_max]
+        ).any()
+
+        return in_x and in_y and in_z and (xy_face or xz_face or yz_face)
+
     def __link_entity_domains(self, dim):
         """
         Internal use only: link all entities from
@@ -920,6 +932,12 @@ class NerveMshCreator(MshCreator):
 
                 elif self.__is_LIFE_electrode(j, bd_x, bd_y, bd_z, ent_com[i]):
                     self.electrodes[j][key] = entities[i][1]
+
+                elif self.__is_PLANAR_electrode(j, bd_x, bd_y, bd_z, ent_com[i], key):
+                    if key == "face":
+                        self.electrodes[j][key].append(entities[i][1])
+                    else:
+                        self.electrodes[j][key] = entities[i][1]
 
     def compute_entity_domain(self):
         """
@@ -1001,9 +1019,6 @@ class NerveMshCreator(MshCreator):
     ####################################################################################################
 
     def compute_res(self):
-        """
-        Build the mesh-refinement fields associated with the nerve geometry.
-        """
         if not self.is_dom and self.is_geo:
             rise_error("compute geometry and domain before resolution")
         elif not self.is_refined:
@@ -1121,10 +1136,7 @@ class NerveMshCreator(MshCreator):
     ############## complex volumes adding methods ##################
     ################################################################
     def __add_mye_section(self, i_sec: int, sec: str, x, ax_pties: dict, l_sec: float):
-        """
-        Add a section of myelinated axon.
-
-        A cone for MYSA sections and cylinder for any ohter type
+        """_summary_
 
         Parameters
         ----------
@@ -1539,3 +1551,62 @@ class NerveMshCreator(MshCreator):
         )
         if ID is not None:
             self.electrodes[ID]["type"] = "CUFF MP"
+
+    # CUSTOM METHOD DECLARATION
+    def add_PLANAR(
+        self,
+        ID=None,
+        x_c=0,
+        y_c=0,
+        z_c=None,
+        length_x=1000,
+        width_y=300,
+        thickness_z=20,
+        is_volume=True,
+    ):
+        """
+        Add a rectangular planar electrode to the mesh.
+
+        Parameters
+        ----------
+        ID : int or None
+            Electrode ID in ``self.electrodes``. If provided, geometry metadata
+            is written back to that electrode entry for domain labeling.
+        x_c : float
+            Electrode center along the nerve axis, in um.
+        y_c : float
+            Electrode center in the transverse y direction, in um.
+        z_c : float or None
+            Electrode center in the transverse z direction, in um. If None, the
+            electrode is placed just outside the nerve surface.
+        length_x : float
+            Electrode length along x, in um.
+        width_y : float
+            Electrode width along y, in um.
+        thickness_z : float
+            Electrode thickness along z, in um.
+        is_volume : bool
+            If True, keep the planar contact volume as an electrode domain.
+        """
+        if z_c is None:
+            z_c = self.z_c + self.Nerve_D / 2 + thickness_z / 2
+
+        if ID is not None:
+            self.electrodes[ID]["kwargs"]["x_c"] = x_c
+            self.electrodes[ID]["kwargs"]["y_c"] = y_c
+            self.electrodes[ID]["kwargs"]["z_c"] = z_c
+            self.electrodes[ID]["kwargs"]["length_x"] = length_x
+            self.electrodes[ID]["kwargs"]["width_y"] = width_y
+            self.electrodes[ID]["kwargs"]["thickness_z"] = thickness_z
+            self.electrodes[ID]["kwargs"]["is_volume"] = is_volume
+            self.electrodes[ID]["volume"] = None
+            self.electrodes[ID]["face"] = []
+            if min(length_x, width_y, thickness_z) / 2 < self.electrodes[ID]["res"]:
+                self.electrodes[ID]["res"] = min(length_x, width_y, thickness_z) / 2
+
+        x0 = x_c - length_x / 2
+        y0 = y_c - width_y / 2
+        z0 = z_c - thickness_z / 2
+
+        self.add_box(x0, y0, z0, length_x, width_y, thickness_z)
+
